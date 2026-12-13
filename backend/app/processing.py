@@ -23,3 +23,24 @@ def score_job(title,description,location,remote):
     score+=20 if any(x in (location or '').lower() for x in ('morocco','maroc','worldwide','anywhere','global')) else 0
     score+=10 if any(x in s for x in ('junior','intern','stage','entry level')) else 0
     return min(100,score)
+
+
+import unicodedata
+from html import unescape
+
+def folded(value):
+    return ''.join(c for c in unicodedata.normalize('NFKD',unescape(value or '').casefold()) if not unicodedata.combining(c))
+
+def search_terms(value):
+    return list(dict.fromkeys(t.strip() for t in value.split(',') if t.strip()))
+
+def matches_keywords(title, description, keywords):
+    text=folded(title+' '+re.sub(r'<[^>]*>', ' ', description or ''))
+    return not keywords or any(re.search(r'(?<!\w)'+re.escape(folded(k))+r'(?!\w)',text) for k in keywords)
+
+MOROCCO_WORDS=('morocco','maroc','المغرب','casablanca','rabat','tanger','tangier','marrakech','marrakesh','agadir','fes','fez','meknes','oujda','kenitra','tetouan','el jadida','mohammedia','beni mellal','safi','nador','settat')
+def geography(location, remote):
+    text=folded(location)
+    if any(re.search(r'(?<!\w)'+re.escape(w)+r'(?!\w)',text) for w in MOROCCO_WORDS):return 2
+    if remote and any(re.search(r'(?<!\w)'+w+r'(?!\w)',text) for w in ('worldwide','anywhere','global','international','africa','emea')):return 1
+    return 0
