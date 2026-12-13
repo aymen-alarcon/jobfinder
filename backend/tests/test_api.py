@@ -89,6 +89,7 @@ def test_sort_before_pagination(client):
     assert client.get('/api/jobs?sort=invalid',headers=H).status_code==422
 
 def test_personal_match_and_application(client,monkeypatch):
+    monkeypatch.delenv("PORTFOLIO_URL", raising=False)
     from email import policy
     from email.parser import BytesParser
     job={**JOB,'title':'Junior NLP Engineer','company':'Example AI','description':'Python NLP PyTorch Kubernetes','location':'Casablanca','remote':False}
@@ -103,7 +104,10 @@ def test_personal_match_and_application(client,monkeypatch):
     d=client.get(base+'?language=en',headers=H).json();assert d['cv']=='ai' and d['recipient']=='' and 'Example AI' in d['body'] and 'Python' in d['body'] and 'github.com/aymen-alarcon/' in d['body']
     payload={k:d[k] for k in ('recipient','subject','body','cv')};payload['recipient']='recruitment@example.com'
     r=client.post(base+'/download',headers=H,json=payload);assert r.status_code==200
-    msg=BytesParser(policy=policy.default).parsebytes(r.content);assert len(list(msg.iter_attachments()))==2
+    msg=BytesParser(policy=policy.default).parsebytes(r.content);assert len(list(msg.iter_attachments()))==1
+    assert "https://aymen-alarcon.github.io/portfolio/" in msg.get_body(preferencelist=("plain",)).get_content()
+    assert "My CV is attached" in d["body"]
+    assert client.get("/api/profile",headers=H).json()["documents"]==["AI-CV.pdf","ServiceNow-CV.pdf"]
     assert any(a.get_filename().endswith('AI-CV.pdf') for a in msg.iter_attachments())
     assert client.post(base+'/send',headers=H,json=payload).status_code==400
     payload['confirmed']=True
@@ -111,11 +115,17 @@ def test_personal_match_and_application(client,monkeypatch):
         assert client.post(base+'/send',headers=H,json=payload).json()['status']=='sent'
         assert client.post(base+'/send',headers=H,json=payload).status_code==409
         assert deliver.call_count==1
+        sent=deliver.call_args.args[0]
+        assert len(list(sent.iter_attachments()))==1
+        assert "https://aymen-alarcon.github.io/portfolio/" in sent.get_body(preferencelist=("plain",)).get_content()
     assert client.get(base,headers=H).json()['status']=='sent'
 
-def test_servicenow_draft(client):
+def test_servicenow_draft(client,monkeypatch):
+    monkeypatch.delenv("PORTFOLIO_URL", raising=False)
     client.post('/api/jobs',headers=H,json={**JOB,'title':'Développeur ServiceNow','company':'Example IT','description':'CSA, CMDB, Flow Designer','location':'Rabat','remote':False})
     jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']
     d=client.get(f'/api/jobs/{jid}/application',headers=H).json()
     assert d['cv']=='servicenow' and d['language']=='fr' and 'CSA' in d['body']
+    assert 'https://aymen-alarcon.github.io/portfolio/' in d['body']
+    assert 'CV en pièce jointe' in d['body']
     assert client.post(f'/api/jobs/{jid}/application/download',headers=H,json={'recipient':'bad\n@example.com','subject':'Test','body':'Test','cv':'ai'}).status_code==422

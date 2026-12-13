@@ -10,6 +10,10 @@ PRIVATE=Path(__file__).parent/'private'
 NAME='Aymen Oumaalla'
 LINKEDIN='https://www.linkedin.com/in/aymen-oumaalla-676b46268/'
 GITHUB='https://github.com/aymen-alarcon/'
+PORTFOLIO='https://aymen-alarcon.github.io/portfolio/'
+
+def portfolio_url():
+    return os.getenv('PORTFOLIO_URL','').strip() or PORTFOLIO
 GROUPS={
  'AI / Data': 'Python,NumPy,Pandas,Matplotlib,Seaborn,Scikit-learn,Machine Learning,Classification,Regression,Feature Engineering,TensorFlow,Keras,PyTorch,CNN,MobileNetV2,Transfer Learning,YOLO,OpenCV,Object Detection,Computer Vision,Deep Learning,NLP,Generative AI,Tokenization,TF-IDF,Word2Vec,RNN,LSTM,GRU,Hugging Face,LangChain,LangGraph,RAG,Fine-tuning,MCP,OpenAI API,Azure AI Foundry,MLflow,MLOps,Streamlit,Joblib,Azure Machine Learning,Azure Data Factory,Data Lake Gen2,Apache Airflow,Data pipelines,Random Forest,Logistic Regression,Time series',
  'Web / DevOps': 'JavaScript,PHP,HTML5,CSS3,React,Laravel,Django,Tailwind CSS,Bootstrap,REST API,JWT,WordPress,PostgreSQL,MySQL,SQLite,MongoDB,Git,GitHub,GitHub Actions,Docker,Docker Compose,CI/CD,DVC,Azure Cloud,Figma,Jira,Scrum,Agile,Kanban,Database design,MVC,PDO',
@@ -41,7 +45,7 @@ def match(title,description,location,remote,keywords='',remote_only=False):
     return {'score':skill+keyword+loc+level,'matched_skills':matched,'unconfirmed_skills':gaps,'keyword_hits':hits,'breakdown':{'skills':skill,'keywords':keyword,'location':loc,'experience':level},'recognized_skill_count':count,'experience':'senior signal' if senior else 'entry-level signal' if entry else 'unknown','note':'Heuristic match, not a hiring probability. Recognized mentions may be optional; unrecognized requirements are not assessed.'}
 
 def profile():
-    return {'name':NAME,'skills':{k:v.split(',') for k,v in GROUPS.items()},'linkedin':LINKEDIN,'github':GITHUB,'portfolio_url':os.getenv('PORTFOLIO_URL',''),'documents':['AI-CV.pdf','ServiceNow-CV.pdf','Portfolio.html']}
+    return {'name':NAME,'skills':{k:v.split(',') for k,v in GROUPS.items()},'linkedin':LINKEDIN,'github':GITHUB,'portfolio_url':portfolio_url(),'documents':['AI-CV.pdf','ServiceNow-CV.pdf']}
 
 def valid_email(value):
     return bool(re.fullmatch(r'[A-Za-z0-9.!#$%&\'*+/=?^_`{|}~-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+',value or ''))
@@ -64,14 +68,14 @@ def draft(job, details, language='auto'):
     else:
         en='During my web development internship, I contributed to an expense and invoicing application, including features and forms.'
         french='Lors de mon stage en développement web, j’ai contribué à une application de gestion des dépenses et de facturation, notamment aux fonctionnalités et formulaires.'
-    portfolio=os.getenv('PORTFOLIO_URL','').strip()
+    portfolio=portfolio_url()
     links=f'LinkedIn: {LINKEDIN}\nGitHub: {GITHUB}'+(f'\nPortfolio: {portfolio}' if portfolio else '')
     if fr:
         subject=f'Candidature – {title} – Aymen Oumaalla'
-        body=f'Bonjour,\n\nJe souhaite vous proposer ma candidature au poste de {title}'+(f' chez {company}' if job.company else '')+'. Je suis en formation en développement full-stack et intelligence artificielle à YouCode UM6P.\n\n'+french+(f' Les compétences mentionnées dans votre annonce que je connais incluent : {skills}.' if skills else '')+'\n\nJe serais heureux d’échanger sur vos besoins et sur la manière dont je pourrais contribuer à votre équipe. Vous trouverez mon CV et mon portfolio en pièces jointes.\n\n'+links+'\n\nCordialement,\n'+NAME
+        body=f'Bonjour,\n\nJe souhaite vous proposer ma candidature au poste de {title}'+(f' chez {company}' if job.company else '')+'. Je suis en formation en développement full-stack et intelligence artificielle à YouCode UM6P.\n\n'+french+(f' Les compétences mentionnées dans votre annonce que je connais incluent : {skills}.' if skills else '')+'\n\nJe serais heureux d’échanger sur vos besoins et sur la manière dont je pourrais contribuer à votre équipe. Vous trouverez mon CV en pièce jointe ainsi que les liens vers mes profils et mon portfolio ci-dessous.\n\n'+links+'\n\nCordialement,\n'+NAME
     else:
         subject=f'Application – {title} – Aymen Oumaalla'
-        body=f'Hello,\n\nI would like to apply for the {title} position'+(f' at {company}' if job.company else '')+'. I am currently training in full-stack development and artificial intelligence at YouCode UM6P.\n\n'+en+(f' My background includes the following skills mentioned in your listing: {skills}.' if skills else '')+'\n\nI would welcome the opportunity to discuss your requirements and how I could contribute. My CV and portfolio are attached.\n\n'+links+'\n\nKind regards,\n'+NAME
+        body=f'Hello,\n\nI would like to apply for the {title} position'+(f' at {company}' if job.company else '')+'. I am currently training in full-stack development and artificial intelligence at YouCode UM6P.\n\n'+en+(f' My background includes the following skills mentioned in your listing: {skills}.' if skills else '')+'\n\nI would welcome the opportunity to discuss your requirements and how I could contribute. My CV is attached, and you can find my portfolio and professional profiles below.\n\n'+links+'\n\nKind regards,\n'+NAME
     return {'recipient':'','subject':subject,'body':body,'cv':cv,'language':'fr' if fr else 'en','source_url':job.url,'smtp_ready':smtp_ready()}
 
 def smtp_ready():return all(os.getenv(k) for k in ('SMTP_HOST','SMTP_FROM','SMTP_USER','SMTP_PASSWORD'))
@@ -83,7 +87,6 @@ def message(recipient,subject,body,cv):
     msg=EmailMessage();msg['To']=recipient;msg['From']=os.getenv('SMTP_FROM') or 'aymenoml2002@gmail.com';msg['Subject']=subject;msg['Date']=formatdate(localtime=True);msg['Message-ID']=make_msgid();msg.set_content(body)
     file=PRIVATE/('AI-CV.pdf' if cv=='ai' else 'ServiceNow-CV.pdf')
     msg.add_attachment(file.read_bytes(),maintype='application',subtype='pdf',filename='Aymen_Oumaalla_'+file.name)
-    msg.add_attachment((PRIVATE/'Portfolio.html').read_bytes(),maintype='text',subtype='html',filename='Aymen_Oumaalla_Portfolio.html')
     return msg
 
 def deliver(msg):
