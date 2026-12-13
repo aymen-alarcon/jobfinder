@@ -1,4 +1,5 @@
 import os, json, hashlib, threading
+from typing import Literal
 from datetime import timedelta
 from contextlib import asynccontextmanager
 from datetime import datetime,timezone
@@ -12,6 +13,10 @@ from .processing import classify,score_job,normalize_url,search_terms,matches_ke
 from .collectors import remotive,arbeitnow,jooble_morocco
 from .intelligence import enrich
 from .notifications import channels,send
+from . import personal
+from fastapi.responses import Response
+from .core import ApplicationAttempt
+from sqlalchemy.exc import IntegrityError
 collection_lock=threading.Lock()
 
 @asynccontextmanager
@@ -19,6 +24,7 @@ async def lifespan(app):
     Base.metadata.create_all(engine)
     with Session() as db:
         if not db.get(Preference,1):db.add(Preference(id=1));db.commit()
+        rescore(db);db.commit()
     yield
 app=FastAPI(title='JobFinder AI',version='1.0.0',lifespan=lifespan)
 
@@ -52,8 +58,17 @@ class JobIn(BaseModel):
     description: str=''
     remote: bool=False
 
-def job_dict(j):
-    return {k:getattr(j,k) for k in ('id','title','company','location','description','url','source','category','remote','score','saved','first_seen','last_seen')}
+def match_details(j,p):
+    return personal.match(j.title,j.description,j.location,j.remote,p.keywords,p.remote_only)
+
+def rescore(db):
+    p=db.get(Preference,1)
+    for j in db.scalars(select(Job)).yield_per(200):j.score=match_details(j,p)["score"]
+
+def job_dict(j,p=None):
+    result={k:getattr(j,k) for k in ('id','title','company','location','description','url','source','category','remote','score','saved','first_seen','last_seen')}
+    if p:result['match']=match_details(j,p)
+    return result
 
 def upsert(db,raw,allow_ai=False):
     try:url=normalize_url(raw['url'])
@@ -79,7 +94,7 @@ def upsert(db,raw,allow_ai=False):
         else:
             analysis.fingerprint=fingerprint;analysis.data=json.dumps(data);analysis.analyzed_at=datetime.now(timezone.utc)
     job.category=json.loads(analysis.data)['category']
-    job.score=score_job(job.title,job.description or '',job.location,job.remote)
+    job.score=match_details(job,db.get(Preference,1))["score"]
     job.last_seen=datetime.now(timezone.utc)
     return status
 
@@ -89,29 +104,44 @@ def health(db:DBSession=Depends(get_db)):
     return {'status':'ok'}
 
 @app.get('/api/jobs',dependencies=[Depends(auth)])
-def jobs(q:str='',category:str='',remote_only:bool=False,saved_only:bool=False,page:int=Query(1,ge=1),limit:int=Query(20,ge=1,le=100),min_score:int=Query(0,ge=0,le=100),location:str='',preferred_only:bool=False,db:DBSession=Depends(get_db)):
+def jobs(q:str='',category:str='',remote_only:bool=False,saved_only:bool=False,page:int=Query(1,ge=1),limit:int=Query(20,ge=1,le=100),min_score:int=Query(0,ge=0,le=100),location:str='',preferred_only:bool=False,sort:Literal['morocco','match_desc','match_asc','newest','oldest']='morocco',db:DBSession=Depends(get_db)):
+    p=db.get(Preference,1)
     query=select(Job).where(Job.score>=min_score)
     if location:query=query.where(Job.location.ilike(f'%{location}%'))
     if q:query=query.where(or_(Job.title.ilike(f'%{q}%'),Job.company.ilike(f'%{q}%'),Job.description.ilike(f'%{q}%')))
     if category:query=query.where(Job.category==category)
     if remote_only:query=query.where(Job.remote.is_(True))
     if saved_only:query=query.where(Job.saved.is_(True))
-    if preferred_only and not saved_only:
-        p=db.get(Preference,1)
-        terms=search_terms(p.keywords)
+    if (preferred_only and not saved_only) or sort=='morocco':
         records=db.scalars(query).all()
-        records=[j for j in records if geography(j.location,j.remote)>0 and (not p.remote_only or j.remote) and j.score>=p.min_score and matches_keywords(j.title,j.description,terms)]
-        records.sort(key=lambda j:(geography(j.location,j.remote),j.score,j.id),reverse=True)
-        return {'total':len(records),'page':page,'items':[job_dict(j) for j in records[(page-1)*limit:page*limit]]}
+        if preferred_only and not saved_only:
+            p=db.get(Preference,1)
+            terms=search_terms(p.keywords)
+            records=[j for j in records if geography(j.location,j.remote)>0 and (not p.remote_only or j.remote) and j.score>=p.min_score and matches_keywords(j.title,j.description,terms)]
+        keys={
+            'morocco':lambda j:(-geography(j.location,j.remote),-j.score,-j.id),
+            'match_desc':lambda j:(-j.score,-j.id),
+            'match_asc':lambda j:(j.score,-j.id),
+            'newest':lambda j:(-j.first_seen.timestamp(),-j.id),
+            'oldest':lambda j:(j.first_seen.timestamp(),j.id),
+        }
+        records.sort(key=keys[sort])
+        return {'total':len(records),'page':page,'items':[job_dict(j,p) for j in records[(page-1)*limit:page*limit]]}
+    ordering={
+        'match_desc':(Job.score.desc(),Job.id.desc()),
+        'match_asc':(Job.score.asc(),Job.id.desc()),
+        'newest':(Job.first_seen.desc(),Job.id.desc()),
+        'oldest':(Job.first_seen.asc(),Job.id.asc()),
+    }
     total=db.scalar(select(func.count()).select_from(query.subquery()))
-    results=db.scalars(query.order_by(Job.first_seen.desc()).offset((page-1)*limit).limit(limit)).all()
-    return {'total':total,'page':page,'items':[job_dict(j) for j in results]}
+    results=db.scalars(query.order_by(*ordering[sort]).offset((page-1)*limit).limit(limit)).all()
+    return {'total':total,'page':page,'items':[job_dict(j,p) for j in results]}
 
 @app.get('/api/jobs/{job_id}',dependencies=[Depends(auth)])
 def job_detail(job_id:int,db:DBSession=Depends(get_db)):
     job=db.get(Job,job_id)
     if not job:raise HTTPException(404,'Job not found')
-    return {**job_dict(job),'analysis':json.loads(a.data) if (a:=db.get(JobAnalysis,job.id)) else None}
+    return {**job_dict(job,db.get(Preference,1)),'analysis':json.loads(a.data) if (a:=db.get(JobAnalysis,job.id)) else None}
 
 @app.post('/api/jobs',dependencies=[Depends(auth)])
 def add_job(payload:JobIn,db:DBSession=Depends(get_db)):
@@ -141,7 +171,7 @@ def preferences(db:DBSession=Depends(get_db)):
 def update_preferences(data:PreferencesIn,db:DBSession=Depends(get_db)):
     p=db.get(Preference,1)
     for k,v in data.model_dump().items():setattr(p,k,v)
-    db.commit();return data
+    db.flush();rescore(db);db.commit();return data
 
 @app.get('/api/runs',dependencies=[Depends(auth)])
 def runs(db:DBSession=Depends(get_db)):
@@ -210,3 +240,50 @@ async def collect_impl(db):
 @app.get('/api/notifications',dependencies=[Depends(auth)])
 def notification_history(db:DBSession=Depends(get_db)):
     return [{'job_id':n.job_id,'channel':n.channel,'status':n.status} for n in db.scalars(select(Notification).order_by(Notification.id.desc()).limit(100))]
+
+
+class ApplicationIn(BaseModel):
+    recipient:str=Field(max_length=254)
+    subject:str=Field(min_length=1,max_length=800)
+    body:str=Field(min_length=1,max_length=16000)
+    cv:Literal['ai','servicenow']
+    confirmed:bool=False
+
+@app.get('/api/profile',dependencies=[Depends(auth)])
+def candidate_profile():return personal.profile()
+
+@app.get('/api/jobs/{job_id}/application',dependencies=[Depends(auth)])
+def application_draft(job_id:int,language:Literal['auto','fr','en']='auto',db:DBSession=Depends(get_db)):
+    job=db.get(Job,job_id)
+    if not job:raise HTTPException(404,'Job not found')
+    result=personal.draft(job,match_details(job,db.get(Preference,1)),language)
+    attempt=db.get(ApplicationAttempt,job_id)
+    result['status']=attempt.status if attempt else 'not_sent'
+    return result
+
+def build_application(job_id,data,db):
+    if not db.get(Job,job_id):raise HTTPException(404,'Job not found')
+    try:return personal.message(data.recipient,data.subject,data.body,data.cv)
+    except ValueError as exc:raise HTTPException(422,str(exc))
+    except OSError:raise HTTPException(503,'Private application documents are missing')
+
+@app.post('/api/jobs/{job_id}/application/download',dependencies=[Depends(auth)])
+def download_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_db)):
+    msg=build_application(job_id,data,db)
+    return Response(msg.as_bytes(),media_type='message/rfc822',headers={'Content-Disposition':'attachment; filename="JobFinder-application.eml"','Cache-Control':'no-store'})
+
+@app.post('/api/jobs/{job_id}/application/send',dependencies=[Depends(auth)])
+def send_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_db)):
+    if not data.confirmed:raise HTTPException(400,'Review the recipient, message and attachments before sending.')
+    if not personal.smtp_ready():raise HTTPException(503,'SMTP not configured; download the email instead.')
+    msg=build_application(job_id,data,db)
+    if db.get(ApplicationAttempt,job_id):raise HTTPException(409,'An application send was already attempted; check your sent mail before retrying manually.')
+    attempt=ApplicationAttempt(job_id=job_id,recipient=data.recipient,status='pending')
+    db.add(attempt)
+    try:db.commit()
+    except IntegrityError:
+        db.rollback();raise HTTPException(409,'Application already attempted')
+    try:personal.deliver(msg)
+    except Exception:
+        attempt.status='uncertain';db.commit();raise HTTPException(502,'Delivery failed or uncertain. Check sent mail; automatic retry disabled.')
+    attempt.status='sent';db.commit();return {'status':'sent'}

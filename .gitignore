@@ -6,3 +6,4 @@ dist/
 logs/
 *.pyc
 .venv/
+backend/app/private/

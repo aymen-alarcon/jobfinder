@@ -51,3 +51,10 @@ class Notification(Base):
     channel: Mapped[str]=mapped_column(String(20))
     status: Mapped[str]=mapped_column(String(20),default='pending')
     __table_args__=(UniqueConstraint('job_id','channel'),)
+
+class ApplicationAttempt(Base):
+    __tablename__='application_attempts'
+    job_id: Mapped[int]=mapped_column(ForeignKey('jobs.id',ondelete='CASCADE'),primary_key=True)
+    recipient: Mapped[str]=mapped_column(String(254))
+    status: Mapped[str]=mapped_column(String(20),default='pending')
+    created: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))

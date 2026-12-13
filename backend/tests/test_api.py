@@ -64,3 +64,58 @@ def test_jooble_receives_saved_keywords(client,monkeypatch):
             client.put('/api/preferences',headers=H,json={'keywords':terms,'remote_only':False,'min_score':0})
             client.post('/api/collect',headers=H)
     assert seen==[(['Django','NLP'],False),(['Symfony'],False)]
+
+def test_sort_before_pagination(client):
+    for title,location,remote in [('Django Developer','Casablanca',False),('Junior AI Engineer','Worldwide',True),('AI Engineer','Rabat',False)]:
+        assert client.post('/api/jobs',headers=H,json={**JOB,'title':title,'url':'https://example.com/'+title.replace(' ','-'),'location':location,'remote':remote,'description':'Python'}).status_code==200
+    client.put('/api/preferences',headers=H,json={'keywords':'Python','remote_only':False,'min_score':0})
+    for preferred in ('true','false'):
+        base='/api/jobs?preferred_only='+preferred
+        descending=client.get(base+'&sort=match_desc',headers=H).json()['items']
+        scores=[j['score'] for j in descending]
+        assert scores==sorted(scores,reverse=True)
+        assert len(set(scores))>1
+        ascending=client.get(base+'&sort=match_asc',headers=H).json()['items']
+        assert [j['score'] for j in ascending]==sorted(scores)
+        for i,job in enumerate(descending,1):
+            result=client.get(base+f'&sort=match_desc&limit=1&page={i}',headers=H).json()
+            assert result['total']==3 and result['items'][0]['id']==job['id']
+        assert client.get(base+'&sort=morocco',headers=H).json()['items'][-1]['location']=='Worldwide'
+        assert client.get(base+'&sort=newest',headers=H).json()['items'][0]['location']=='Rabat'
+        assert client.get(base+'&sort=oldest',headers=H).json()['items'][0]['location']=='Casablanca'
+    for job in descending:
+        client.post(f"/api/jobs/{job['id']}/save",headers=H)
+    assert [j['score'] for j in client.get('/api/jobs?saved_only=true&sort=match_desc',headers=H).json()['items']]==scores
+    assert client.get('/api/jobs?sort=invalid',headers=H).status_code==422
+
+def test_personal_match_and_application(client,monkeypatch):
+    from email import policy
+    from email.parser import BytesParser
+    job={**JOB,'title':'Junior NLP Engineer','company':'Example AI','description':'Python NLP PyTorch Kubernetes','location':'Casablanca','remote':False}
+    assert client.post('/api/jobs',headers=H,json=job).status_code==200
+    j=client.get('/api/jobs',headers=H).json()['items'][0]; jid=j['id']; base=f'/api/jobs/{jid}/application'
+    assert 'Python' in j['match']['matched_skills'] and 'Kubernetes' in j['match']['unconfirmed_skills']
+    client.put('/api/preferences',headers=H,json={'keywords':'NLP','remote_only':False,'min_score':0})
+    first=client.get('/api/jobs',headers=H).json()['items'][0]['score']
+    client.put('/api/preferences',headers=H,json={'keywords':'PHP','remote_only':False,'min_score':0})
+    assert client.get('/api/jobs',headers=H).json()['items'][0]['score']<first
+    assert client.get('/api/profile').status_code==401
+    d=client.get(base+'?language=en',headers=H).json();assert d['cv']=='ai' and d['recipient']=='' and 'Example AI' in d['body'] and 'Python' in d['body'] and 'github.com/aymen-alarcon/' in d['body']
+    payload={k:d[k] for k in ('recipient','subject','body','cv')};payload['recipient']='recruitment@example.com'
+    r=client.post(base+'/download',headers=H,json=payload);assert r.status_code==200
+    msg=BytesParser(policy=policy.default).parsebytes(r.content);assert len(list(msg.iter_attachments()))==2
+    assert any(a.get_filename().endswith('AI-CV.pdf') for a in msg.iter_attachments())
+    assert client.post(base+'/send',headers=H,json=payload).status_code==400
+    payload['confirmed']=True
+    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver') as deliver:
+        assert client.post(base+'/send',headers=H,json=payload).json()['status']=='sent'
+        assert client.post(base+'/send',headers=H,json=payload).status_code==409
+        assert deliver.call_count==1
+    assert client.get(base,headers=H).json()['status']=='sent'
+
+def test_servicenow_draft(client):
+    client.post('/api/jobs',headers=H,json={**JOB,'title':'Développeur ServiceNow','company':'Example IT','description':'CSA, CMDB, Flow Designer','location':'Rabat','remote':False})
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']
+    d=client.get(f'/api/jobs/{jid}/application',headers=H).json()
+    assert d['cv']=='servicenow' and d['language']=='fr' and 'CSA' in d['body']
+    assert client.post(f'/api/jobs/{jid}/application/download',headers=H,json={'recipient':'bad\n@example.com','subject':'Test','body':'Test','cv':'ai'}).status_code==422
