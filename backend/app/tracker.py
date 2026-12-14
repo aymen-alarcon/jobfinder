@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 from html import unescape
 import httpx
 
-SHEET_ID='1kXzdZVI_JRKJ8IayOpu5b-YpB8qZm_J0'
+SHEET_ID='1ASD76iB-mmBynRHKvtRz4wm0W2Zt7_wlwH7C5Qu9IMQ'
 TAB='JobFinder Applications'
 HEADERS=['Application ID','Company','Recruitment email','Applied at (Africa/Casablanca)','Job title','Original job URL','Posted at','Status']
 EMAIL=re.compile(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}',re.I)
@@ -86,6 +86,6 @@ def sheet_sync(job,attempt):
         created=attempt.created
         if not created.tzinfo:created=created.replace(tzinfo=timezone.utc)
         posted=job.posted_at.isoformat() if job.posted_at else ''
-        row=[aid,job.company or '',attempt.recipient,created.astimezone(ZoneInfo('Africa/Casablanca')).isoformat(timespec='seconds'),job.title,job.url,posted,'Applied (manual confirmation)']
+        row=[aid,job.company or '',attempt.recipient,created.astimezone(ZoneInfo('Africa/Casablanca')).isoformat(timespec='seconds'),job.title,job.url,posted,'Applied (SMTP accepted)' if attempt.status=='sent' else 'Applied (manual confirmation)']
         checked(client.post(base+'/values/'+rng+':append',params={'valueInputOption':'RAW','insertDataOption':'INSERT_ROWS'},json={'values':[row]}))
     return 'synced'

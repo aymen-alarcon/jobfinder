@@ -109,7 +109,7 @@ def test_personal_match_and_application(client,monkeypatch):
     assert "My CV is attached" in d["body"]
     assert client.get("/api/profile",headers=H).json()["documents"]==["AI-CV.pdf","ServiceNow-CV.pdf"]
     assert any(a.get_filename().endswith('AI-CV.pdf') for a in msg.iter_attachments())
-    assert client.post(base+'/send',headers=H,json=payload).status_code==410
+    assert client.post(base+'/send',headers=H,json=payload).status_code==422
     assert client.post(base+'/confirm',headers=H,json=payload).status_code==422
     payload['confirmed']=True
     with patch.object(main.personal,'deliver') as deliver, patch.object(main.tracker,'sheet_sync',return_value='synced') as sync:
@@ -154,3 +154,31 @@ def test_manual_sync_failure(client):
     with patch.object(main.tracker,'sheet_sync',return_value='synced'):
         r2=client.post(path,headers=H,json=payload).json()
         assert r2['applied_at']==r['applied_at'] and r2['sheet_sync']=='synced'
+
+
+def test_explicit_send_and_sync(client):
+    client.post('/api/jobs',headers=H,json=JOB)
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id'];path=f'/api/jobs/{jid}/application'
+    payload={'recipient':'careers@sample.org','subject':'Application','body':'Reviewed draft','cv':'ai','confirmed':True}
+    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver') as deliver,patch.object(main.tracker,'sheet_sync',side_effect=RuntimeError('offline')):
+        assert client.post(path+'/send',headers=H,json={**payload,'confirmed':False}).status_code==422
+        assert deliver.call_count==0
+        result=client.post(path+'/send',headers=H,json=payload).json()
+        assert result['status']=='sent' and result['sheet_sync']=='failed'
+        assert client.post(path+'/send',headers=H,json=payload).status_code==409
+        assert deliver.call_count==1
+        with patch.object(main.tracker,'sheet_sync',return_value='synced'):
+            retry=client.post(path+'/sync',headers=H).json()
+            assert retry['sheet_sync']=='synced' and retry['applied_at']==result['applied_at']
+            assert deliver.call_count==1
+
+def test_uncertain_smtp_no_resend(client):
+    client.post('/api/jobs',headers=H,json=JOB)
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id'];path=f'/api/jobs/{jid}/application'
+    payload={'recipient':'careers@sample.org','subject':'Application','body':'Reviewed draft','cv':'ai','confirmed':True}
+    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver',side_effect=RuntimeError('offline')) as deliver,patch.object(main.tracker,'sheet_sync') as sync:
+        assert client.post(path+'/send',headers=H,json=payload).status_code==502
+        assert client.get(path,headers=H).json()['status']=='uncertain'
+        assert client.post(path+'/send',headers=H,json=payload).status_code==409
+        assert client.post(path+'/sync',headers=H).status_code==409
+        assert deliver.call_count==1 and sync.call_count==0

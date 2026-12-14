@@ -280,10 +280,30 @@ def download_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_
     msg=build_application(job_id,data,db)
     return Response(msg.as_bytes(),media_type='message/rfc822',headers={'Content-Disposition':'attachment; filename="JobFinder-application.eml"','Cache-Control':'no-store'})
 
-# Retired SMTP application endpoint: daily digest delivery is unaffected.
+# Only an authenticated, explicitly confirmed request can send an application.
 @app.post('/api/jobs/{job_id}/application/send',dependencies=[Depends(auth)])
-def send_application(job_id:int):
-    raise HTTPException(410,'Automatic application sending disabled. Download the draft and send manually.')
+def send_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_db)):
+    if not data.confirmed:raise HTTPException(422,'Review the application and confirm sending first.')
+    with tracking_lock:
+        job=db.get(Job,job_id)
+        if not job:raise HTTPException(404,'Job not found')
+        if db.get(ApplicationAttempt,job_id):raise HTTPException(409,'An application attempt already exists. Check its status; do not resend.')
+        if not personal.smtp_ready():raise HTTPException(503,'SMTP is not configured.')
+        msg=build_application(job_id,data,db)
+        attempt=ApplicationAttempt(job_id=job_id,recipient=data.recipient,status='sending')
+        db.add(attempt)
+        try:db.commit()
+        except IntegrityError:
+            db.rollback();raise HTTPException(409,'An application attempt already exists.')
+        try:personal.deliver(msg)
+        except Exception:
+            # SMTP errors can occur after the server accepted the message. Never retry automatically.
+            attempt.status='uncertain';db.commit()
+            raise HTTPException(502,'SMTP delivery could not be confirmed. Check Gmail Sent before taking any further action.')
+        attempt.status='sent';attempt.created=datetime.now(timezone.utc);db.commit()
+        try:sync=tracker.sheet_sync(job,attempt)
+        except Exception:sync='failed'
+        return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}
 
 class ConfirmApplication(BaseModel):
     recipient:str=Field(max_length=254)
@@ -300,8 +320,19 @@ def confirm_application(job_id:int,data:ConfirmApplication,db:DBSession=Depends(
         if not attempt:
             attempt=ApplicationAttempt(job_id=job_id,recipient=data.recipient,status='manual_sent');db.add(attempt);db.commit()
         elif attempt.recipient.lower()!=data.recipient.lower():raise HTTPException(409,'Application already recorded with another recipient.')
+        elif attempt.status=='sending':raise HTTPException(409,'Delivery in progress or interrupted. Check Gmail Sent before confirming.')
         elif attempt.status!='manual_sent' and attempt.status!='sent':
             attempt.status='manual_sent';attempt.created=datetime.now(timezone.utc);db.commit()
+        try:sync=tracker.sheet_sync(job,attempt)
+        except Exception:sync='failed'
+        return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}
+
+@app.post('/api/jobs/{job_id}/application/sync',dependencies=[Depends(auth)])
+def retry_application_sync(job_id:int,db:DBSession=Depends(get_db)):
+    with tracking_lock:
+        job=db.get(Job,job_id);attempt=db.get(ApplicationAttempt,job_id)
+        if not job or not attempt:raise HTTPException(404,'Application not found')
+        if attempt.status not in ('sent','manual_sent'):raise HTTPException(409,'Application delivery is not confirmed.')
         try:sync=tracker.sheet_sync(job,attempt)
         except Exception:sync='failed'
         return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}
