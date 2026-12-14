@@ -30,7 +30,7 @@ async def lifespan(app):
         if not db.get(Preference,1):db.add(Preference(id=1));db.commit()
         rescore(db);db.commit()
     yield
-app=FastAPI(title='JobFinder AI',version='1.0.0',lifespan=lifespan)
+app=FastAPI(title='JobFinder AI',version='1.6.0',lifespan=lifespan)
 
 def get_db():
     with Session() as db:yield db
@@ -110,14 +110,24 @@ def health(db:DBSession=Depends(get_db)):
     return {'status':'ok'}
 
 @app.get('/api/jobs',dependencies=[Depends(auth)])
-def jobs(q:str='',category:str='',remote_only:bool=False,saved_only:bool=False,page:int=Query(1,ge=1),limit:int=Query(20,ge=1,le=100),min_score:int=Query(0,ge=0,le=100),location:str='',preferred_only:bool=False,sort:Literal['morocco','match_desc','match_asc','newest','oldest']='morocco',db:DBSession=Depends(get_db)):
+def jobs(q:str='',category:str='',remote_only:bool=False,saved_only:bool=False,applied_only:bool=False,page:int=Query(1,ge=1),limit:int=Query(20,ge=1,le=100),min_score:int=Query(0,ge=0,le=100),location:str='',preferred_only:bool=False,sort:Literal['morocco','match_desc','match_asc','newest','oldest']='morocco',db:DBSession=Depends(get_db)):
     p=db.get(Preference,1)
+    applied_ids=select(ApplicationAttempt.job_id).where(ApplicationAttempt.status.in_(['sent','manual_sent']))
     query=select(Job).where(Job.score>=min_score)
+    if applied_only:
+        query=query.where(Job.id.in_(applied_ids))
+    else:
+        query=query.where(Job.id.not_in(applied_ids))
     if location:query=query.where(Job.location.ilike(f'%{location}%'))
     if q:query=query.where(or_(Job.title.ilike(f'%{q}%'),Job.company.ilike(f'%{q}%'),Job.description.ilike(f'%{q}%')))
     if category:query=query.where(Job.category==category)
     if remote_only:query=query.where(Job.remote.is_(True))
-    if saved_only:query=query.where(Job.saved.is_(True))
+    if saved_only and not applied_only:query=query.where(Job.saved.is_(True))
+    if applied_only:
+        query=query.join(ApplicationAttempt,ApplicationAttempt.job_id==Job.id)
+        total=db.scalar(select(func.count()).select_from(query.subquery()))
+        rows=db.execute(query.add_columns(ApplicationAttempt).order_by(ApplicationAttempt.created.desc(),Job.id.desc()).offset((page-1)*limit).limit(limit)).all()
+        return {'total':total,'page':page,'items':[{**job_dict(j,p),'application_status':a.status,'applied_at':a.created,'recipient':a.recipient} for j,a in rows]}
     if (preferred_only and not saved_only) or sort=='morocco':
         records=db.scalars(query).all()
         if preferred_only and not saved_only:
@@ -185,7 +195,7 @@ def runs(db:DBSession=Depends(get_db)):
 
 @app.get('/api/stats',dependencies=[Depends(auth)])
 def stats(db:DBSession=Depends(get_db)):
-    return {'total':db.scalar(select(func.count()).select_from(Job)), 'saved':db.scalar(select(func.count()).select_from(Job).where(Job.saved.is_(True))), 'categories':dict(db.execute(select(Job.category,func.count()).group_by(Job.category)).all())}
+    return {'total':db.scalar(select(func.count()).select_from(Job)), 'saved':db.scalar(select(func.count()).select_from(Job).where(Job.saved.is_(True),Job.id.not_in(select(ApplicationAttempt.job_id).where(ApplicationAttempt.status.in_(['sent','manual_sent']))))), 'applied':db.scalar(select(func.count()).select_from(ApplicationAttempt).where(ApplicationAttempt.status.in_(['sent','manual_sent']))), 'categories':dict(db.execute(select(Job.category,func.count()).group_by(Job.category)).all())}
 
 @app.post('/api/collect',dependencies=[Depends(auth)])
 async def collect(db:DBSession=Depends(get_db)):
@@ -222,7 +232,7 @@ async def collect_impl(db):
     run=db.get(Run,run.id)
     run.inserted=inserted;run.updated=updated
     p=db.get(Preference,1)
-    candidates=db.scalars(select(Job).where(Job.first_seen>=datetime.now(timezone.utc)-timedelta(days=7),Job.score>=p.min_score).order_by(Job.score.desc())).all()
+    candidates=db.scalars(select(Job).where(Job.first_seen>=datetime.now(timezone.utc)-timedelta(days=7),Job.score>=p.min_score,Job.id.not_in(select(ApplicationAttempt.job_id).where(ApplicationAttempt.status.in_(['sent','manual_sent'])))).order_by(Job.score.desc())).all()
     candidates=[j for j in candidates if geography(j.location,j.remote)>0 and (not remote_only or j.remote) and matches_keywords(j.title,j.description,keywords)]
     candidates.sort(key=lambda j:(geography(j.location,j.remote),j.score),reverse=True)
     for channel in channels():
@@ -264,8 +274,9 @@ def application_draft(job_id:int,language:Literal['auto','fr','en']='auto',db:DB
     if not job:raise HTTPException(404,'Job not found')
     result=personal.draft(job,match_details(job,db.get(Preference,1)),language)
     attempt=db.get(ApplicationAttempt,job_id)
-    result.update(tracker.contact(job))
-    if attempt:result['recipient']=attempt.recipient
+    if attempt:
+        result.update({'recipient':attempt.recipient,'contact_source':None,'contact_note':'Recorded application recipient.'})
+    else:result.update(tracker.contact(job))
     result['status']=attempt.status if attempt else 'not_sent'
     return result
 
@@ -306,13 +317,13 @@ def send_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_db))
         return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}
 
 class ConfirmApplication(BaseModel):
-    recipient:str=Field(max_length=254)
+    recipient:str=Field(default='',max_length=254)
     confirmed:bool=False
 
 tracking_lock=threading.Lock()
 @app.post('/api/jobs/{job_id}/application/confirm',dependencies=[Depends(auth)])
 def confirm_application(job_id:int,data:ConfirmApplication,db:DBSession=Depends(get_db)):
-    if not data.confirmed or not personal.valid_email(data.recipient):raise HTTPException(422,'Confirm manual sending and enter a valid recipient.')
+    if not data.confirmed or (data.recipient and not personal.valid_email(data.recipient)):raise HTTPException(422,'Confirm the application and enter a valid recipient if applicable.')
     with tracking_lock:
         job=db.get(Job,job_id)
         if not job:raise HTTPException(404,'Job not found')
@@ -336,3 +347,39 @@ def retry_application_sync(job_id:int,db:DBSession=Depends(get_db)):
         try:sync=tracker.sheet_sync(job,attempt)
         except Exception:sync='failed'
         return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}
+
+
+class ExternalApplication(BaseModel):
+    title:str=Field(min_length=1,max_length=500)
+    company:str=Field(min_length=1,max_length=250)
+    url:str=Field(min_length=1,max_length=4000)
+    recipient:str=Field(default='',max_length=254)
+    location:str=Field(default='',max_length=250)
+    posted_at:datetime | None=None
+    applied_at:datetime | None=None
+    confirmed:bool=False
+
+@app.post('/api/applications/manual',dependencies=[Depends(auth)])
+def add_external_application(data:ExternalApplication,db:DBSession=Depends(get_db)):
+    if not data.confirmed or not data.title.strip() or not data.company.strip():raise HTTPException(422,'Confirm that you already applied and enter the company and title.')
+    if data.recipient and not personal.valid_email(data.recipient):raise HTTPException(422,'Invalid recruitment email.')
+    try:url=normalize_url(data.url)
+    except ValueError:raise HTTPException(422,'Enter a valid HTTP(S) job URL.')
+    applied=tracker.posting_date(data.applied_at) if data.applied_at else datetime.now(timezone.utc)
+    if applied is None:raise HTTPException(422,'Invalid or future application date.')
+    with tracking_lock:
+        job=db.scalar(select(Job).where(Job.url==url))
+        if not job:
+            upsert(db,{'title':data.title,'company':data.company,'url':url,'source':'Manual','location':data.location,'description':'','remote':False,'posted_at':data.posted_at})
+            job=db.scalar(select(Job).where(Job.url==url))
+        attempt=db.get(ApplicationAttempt,job.id)
+        if attempt:
+            raise HTTPException(409,'Application already recorded or delivery uncertain. Open the existing job to review or retry tracker sync.')
+        attempt=ApplicationAttempt(job_id=job.id,recipient=data.recipient,status='manual_sent',created=applied)
+        db.add(attempt)
+        try:db.commit()
+        except IntegrityError:
+            db.rollback();raise HTTPException(409,'Application already recorded.')
+        try:sync=tracker.sheet_sync(job,attempt)
+        except Exception:sync='failed'
+        return {'job_id':job.id,'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}

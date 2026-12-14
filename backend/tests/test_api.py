@@ -182,3 +182,41 @@ def test_uncertain_smtp_no_resend(client):
         assert client.post(path+'/send',headers=H,json=payload).status_code==409
         assert client.post(path+'/sync',headers=H).status_code==409
         assert deliver.call_count==1 and sync.call_count==0
+
+
+def test_applied_section_and_external_application(client):
+    assert client.post('/api/jobs',headers=H,json=JOB).status_code==200
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']
+    client.post(f'/api/jobs/{jid}/save',headers=H)
+    with patch.object(main.personal,'deliver') as deliver,patch.object(main.tracker,'sheet_sync',return_value='synced') as sync:
+        assert client.post(f'/api/jobs/{jid}/application/confirm',headers=H,json={'confirmed':True,'recipient':'careers@sample.org'}).status_code==200
+        assert client.get('/api/jobs',headers=H).json()['total']==0
+        assert client.get('/api/jobs?saved_only=true',headers=H).json()['total']==0
+        a=client.get('/api/jobs?applied_only=true&preferred_only=true',headers=H).json()
+        assert a['total']==1 and a['items'][0]['recipient']=='careers@sample.org'
+        assert client.get('/api/stats',headers=H).json()['applied']==1
+        ext={'company':'External Co','title':'Developer','url':'https://sample.org/external','confirmed':True,'applied_at':'2025-01-01T12:00:00Z'}
+        assert client.post('/api/applications/manual',headers=H,json={**ext,'confirmed':False}).status_code==422
+        assert client.post('/api/applications/manual',headers=H,json=ext).json()['sheet_sync']=='synced'
+        assert client.post('/api/applications/manual',headers=H,json=ext).status_code==409
+        a=client.get('/api/jobs?applied_only=true&limit=1&page=2',headers=H).json()
+        assert a['total']==2 and a['items'][0]['company']=='External Co'
+        assert a['items'][0]['recipient']==''
+        assert deliver.call_count==0 and sync.call_count==2
+    assert client.get('/api/jobs',headers=H).json()['total']==0
+
+
+def test_sent_moves_and_uncertain_stays(client):
+    client.post('/api/jobs',headers=H,json=JOB)
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']
+    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver'),patch.object(main.tracker,'sheet_sync',return_value='failed'):
+        r=client.post(f'/api/jobs/{jid}/application/send',headers=H,json={'recipient':'careers@sample.org','subject':'Application','body':'Reviewed','cv':'ai','confirmed':True})
+        assert r.json()['sheet_sync']=='failed'
+        assert client.get('/api/jobs',headers=H).json()['total']==0
+        assert client.get('/api/jobs?applied_only=true',headers=H).json()['items'][0]['application_status']=='sent'
+    client.post('/api/jobs',headers=H,json={**JOB,'url':'https://sample.org/uncertain'})
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']
+    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver',side_effect=RuntimeError()):
+        assert client.post(f'/api/jobs/{jid}/application/send',headers=H,json={'recipient':'careers@sample.org','subject':'Application','body':'Reviewed','cv':'ai','confirmed':True}).status_code==502
+    assert client.get('/api/jobs',headers=H).json()['total']==1
+    assert client.get('/api/jobs?applied_only=true',headers=H).json()['total']==1
