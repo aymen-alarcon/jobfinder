@@ -1,4 +1,5 @@
 import httpx
+from .tracker import posting_date
 
 # Public job-board JSON API; no login-wall scraping.
 async def remotive():
@@ -9,7 +10,7 @@ async def remotive():
     jobs=[]
     for item in data.get('jobs',[]):
         if not item.get('title') or not item.get('url'):continue
-        jobs.append({'title':item['title'],'company':item.get('company_name'),'location':item.get('candidate_required_location'),'description':item.get('description') or '', 'url':item['url'],'source':'Remotive','remote':True})
+        jobs.append({'title':item['title'],'company':item.get('company_name'),'location':item.get('candidate_required_location'),'description':item.get('description') or '', 'url':item['url'],'source':'Remotive','remote':True,'posted_at':posting_date(item.get('publication_date'))})
     return jobs
 
 # Another public JSON API, subject to the provider's usage terms.
@@ -21,7 +22,7 @@ async def arbeitnow():
     jobs=[]
     for item in data.get('data',[]):
         if not item.get('title') or not item.get('url'):continue
-        jobs.append({'title':item['title'],'company':item.get('company_name'),'location':item.get('location'),'description':item.get('description') or '', 'url':item['url'],'source':'Arbeitnow','remote':bool(item.get('remote'))})
+        jobs.append({'title':item['title'],'company':item.get('company_name'),'location':item.get('location'),'description':item.get('description') or '', 'url':item['url'],'source':'Arbeitnow','remote':bool(item.get('remote')),'posted_at':posting_date(item.get('created_at'))})
     return jobs
 
 

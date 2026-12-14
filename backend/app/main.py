@@ -13,7 +13,8 @@ from .processing import classify,score_job,normalize_url,search_terms,matches_ke
 from .collectors import remotive,arbeitnow,jooble_morocco
 from .intelligence import enrich
 from .notifications import channels,send
-from . import personal
+from . import personal, tracker
+from sqlalchemy import inspect, text
 from fastapi.responses import Response
 from .core import ApplicationAttempt
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +23,9 @@ collection_lock=threading.Lock()
 @asynccontextmanager
 async def lifespan(app):
     Base.metadata.create_all(engine)
+    with engine.begin() as conn:
+        if "posted_at" not in {c["name"] for c in inspect(conn).get_columns("jobs")}:
+            conn.execute(text("ALTER TABLE jobs ADD COLUMN posted_at TIMESTAMP" + (" WITH TIME ZONE" if engine.dialect.name=="postgresql" else "")))
     with Session() as db:
         if not db.get(Preference,1):db.add(Preference(id=1));db.commit()
         rescore(db);db.commit()
@@ -57,6 +61,7 @@ class JobIn(BaseModel):
     location: str | None=None
     description: str=''
     remote: bool=False
+    posted_at: datetime | None=None
 
 def match_details(j,p):
     return personal.match(j.title,j.description,j.location,j.remote,p.keywords,p.remote_only)
@@ -66,7 +71,7 @@ def rescore(db):
     for j in db.scalars(select(Job)).yield_per(200):j.score=match_details(j,p)["score"]
 
 def job_dict(j,p=None):
-    result={k:getattr(j,k) for k in ('id','title','company','location','description','url','source','category','remote','score','saved','first_seen','last_seen')}
+    result={k:getattr(j,k) for k in ('id','title','company','location','description','url','source','category','remote','score','saved','first_seen','last_seen','posted_at')}
     if p:result['match']=match_details(j,p)
     return result
 
@@ -84,6 +89,7 @@ def upsert(db,raw,allow_ai=False):
             value=raw[key]
             if key in ('title','company','location','source') and isinstance(value,str):value=value.strip()[:{'title':500,'company':250,'location':250,'source':100}[key]]
             setattr(job,key,value)
+    if (posted:=tracker.posting_date(raw.get("posted_at"))):job.posted_at=posted
     db.flush()
     fingerprint=hashlib.sha256((job.title+'\n'+(job.description or '')).encode()).hexdigest()
     analysis=db.get(JobAnalysis,job.id)
@@ -122,16 +128,16 @@ def jobs(q:str='',category:str='',remote_only:bool=False,saved_only:bool=False,p
             'morocco':lambda j:(-geography(j.location,j.remote),-j.score,-j.id),
             'match_desc':lambda j:(-j.score,-j.id),
             'match_asc':lambda j:(j.score,-j.id),
-            'newest':lambda j:(-j.first_seen.timestamp(),-j.id),
-            'oldest':lambda j:(j.first_seen.timestamp(),j.id),
+            'newest':lambda j:(j.posted_at is None,-j.posted_at.timestamp() if j.posted_at else 0,-j.id),
+            'oldest':lambda j:(j.posted_at is None,j.posted_at.timestamp() if j.posted_at else 0,j.id),
         }
         records.sort(key=keys[sort])
         return {'total':len(records),'page':page,'items':[job_dict(j,p) for j in records[(page-1)*limit:page*limit]]}
     ordering={
         'match_desc':(Job.score.desc(),Job.id.desc()),
         'match_asc':(Job.score.asc(),Job.id.desc()),
-        'newest':(Job.first_seen.desc(),Job.id.desc()),
-        'oldest':(Job.first_seen.asc(),Job.id.asc()),
+        'newest':(Job.posted_at.desc().nulls_last(),Job.id.desc()),
+        'oldest':(Job.posted_at.asc().nulls_last(),Job.id.asc()),
     }
     total=db.scalar(select(func.count()).select_from(query.subquery()))
     results=db.scalars(query.order_by(*ordering[sort]).offset((page-1)*limit).limit(limit)).all()
@@ -258,6 +264,8 @@ def application_draft(job_id:int,language:Literal['auto','fr','en']='auto',db:DB
     if not job:raise HTTPException(404,'Job not found')
     result=personal.draft(job,match_details(job,db.get(Preference,1)),language)
     attempt=db.get(ApplicationAttempt,job_id)
+    result.update(tracker.contact(job))
+    if attempt:result['recipient']=attempt.recipient
     result['status']=attempt.status if attempt else 'not_sent'
     return result
 
@@ -272,18 +280,28 @@ def download_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_
     msg=build_application(job_id,data,db)
     return Response(msg.as_bytes(),media_type='message/rfc822',headers={'Content-Disposition':'attachment; filename="JobFinder-application.eml"','Cache-Control':'no-store'})
 
+# Retired SMTP application endpoint: daily digest delivery is unaffected.
 @app.post('/api/jobs/{job_id}/application/send',dependencies=[Depends(auth)])
-def send_application(job_id:int,data:ApplicationIn,db:DBSession=Depends(get_db)):
-    if not data.confirmed:raise HTTPException(400,'Review the recipient, message and attachments before sending.')
-    if not personal.smtp_ready():raise HTTPException(503,'SMTP not configured; download the email instead.')
-    msg=build_application(job_id,data,db)
-    if db.get(ApplicationAttempt,job_id):raise HTTPException(409,'An application send was already attempted; check your sent mail before retrying manually.')
-    attempt=ApplicationAttempt(job_id=job_id,recipient=data.recipient,status='pending')
-    db.add(attempt)
-    try:db.commit()
-    except IntegrityError:
-        db.rollback();raise HTTPException(409,'Application already attempted')
-    try:personal.deliver(msg)
-    except Exception:
-        attempt.status='uncertain';db.commit();raise HTTPException(502,'Delivery failed or uncertain. Check sent mail; automatic retry disabled.')
-    attempt.status='sent';db.commit();return {'status':'sent'}
+def send_application(job_id:int):
+    raise HTTPException(410,'Automatic application sending disabled. Download the draft and send manually.')
+
+class ConfirmApplication(BaseModel):
+    recipient:str=Field(max_length=254)
+    confirmed:bool=False
+
+tracking_lock=threading.Lock()
+@app.post('/api/jobs/{job_id}/application/confirm',dependencies=[Depends(auth)])
+def confirm_application(job_id:int,data:ConfirmApplication,db:DBSession=Depends(get_db)):
+    if not data.confirmed or not personal.valid_email(data.recipient):raise HTTPException(422,'Confirm manual sending and enter a valid recipient.')
+    with tracking_lock:
+        job=db.get(Job,job_id)
+        if not job:raise HTTPException(404,'Job not found')
+        attempt=db.get(ApplicationAttempt,job_id)
+        if not attempt:
+            attempt=ApplicationAttempt(job_id=job_id,recipient=data.recipient,status='manual_sent');db.add(attempt);db.commit()
+        elif attempt.recipient.lower()!=data.recipient.lower():raise HTTPException(409,'Application already recorded with another recipient.')
+        elif attempt.status!='manual_sent' and attempt.status!='sent':
+            attempt.status='manual_sent';attempt.created=datetime.now(timezone.utc);db.commit()
+        try:sync=tracker.sheet_sync(job,attempt)
+        except Exception:sync='failed'
+        return {'status':attempt.status,'sheet_sync':sync,'applied_at':attempt.created}

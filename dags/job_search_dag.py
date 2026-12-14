@@ -12,5 +12,5 @@ def collect_jobs():
     if result['status']=='failed':raise RuntimeError(str(result['errors']))
     return result
 
-with DAG('jobfinder_daily',start_date=pendulum.datetime(2026,12,1,tz="Africa/Casablanca"),schedule='0 8 * * *',catchup=False,max_active_runs=1,default_args={'retries':1,'retry_delay':timedelta(minutes=5)},tags=['jobfinder']) as dag:
+with DAG('jobfinder_daily',start_date=pendulum.datetime(2026,12,1,tz="Africa/Casablanca"),schedule='0 10,18 * * *',catchup=False,max_active_runs=1,default_args={'retries':1,'retry_delay':timedelta(minutes=5)},tags=['jobfinder']) as dag:
     PythonOperator(task_id='collect_and_process',python_callable=collect_jobs)

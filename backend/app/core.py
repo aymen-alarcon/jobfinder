@@ -20,6 +20,7 @@ class Job(Base):
     remote: Mapped[bool]=mapped_column(Boolean,default=False)
     score: Mapped[float]=mapped_column(Float,default=0)
     saved: Mapped[bool]=mapped_column(Boolean,default=False)
+    posted_at: Mapped[datetime | None]=mapped_column(DateTime(timezone=True),nullable=True)
     first_seen: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
     last_seen: Mapped[datetime]=mapped_column(DateTime(timezone=True),default=lambda:datetime.now(timezone.utc))
 class Preference(Base):

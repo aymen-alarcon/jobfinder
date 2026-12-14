@@ -109,16 +109,17 @@ def test_personal_match_and_application(client,monkeypatch):
     assert "My CV is attached" in d["body"]
     assert client.get("/api/profile",headers=H).json()["documents"]==["AI-CV.pdf","ServiceNow-CV.pdf"]
     assert any(a.get_filename().endswith('AI-CV.pdf') for a in msg.iter_attachments())
-    assert client.post(base+'/send',headers=H,json=payload).status_code==400
+    assert client.post(base+'/send',headers=H,json=payload).status_code==410
+    assert client.post(base+'/confirm',headers=H,json=payload).status_code==422
     payload['confirmed']=True
-    with patch.object(main.personal,'smtp_ready',return_value=True),patch.object(main.personal,'deliver') as deliver:
-        assert client.post(base+'/send',headers=H,json=payload).json()['status']=='sent'
-        assert client.post(base+'/send',headers=H,json=payload).status_code==409
-        assert deliver.call_count==1
-        sent=deliver.call_args.args[0]
-        assert len(list(sent.iter_attachments()))==1
-        assert "https://aymen-alarcon.github.io/portfolio/" in sent.get_body(preferencelist=("plain",)).get_content()
-    assert client.get(base,headers=H).json()['status']=='sent'
+    with patch.object(main.personal,'deliver') as deliver, patch.object(main.tracker,'sheet_sync',return_value='synced') as sync:
+        first=client.post(base+'/confirm',headers=H,json=payload).json()
+        second=client.post(base+'/confirm',headers=H,json=payload).json()
+        assert first['status']=='manual_sent' and first['sheet_sync']=='synced'
+        assert first['applied_at']==second['applied_at']
+        assert deliver.call_count==0 and sync.call_count==2
+    assert client.get(base,headers=H).json()['status']=='manual_sent'
+
 
 def test_servicenow_draft(client,monkeypatch):
     monkeypatch.delenv("PORTFOLIO_URL", raising=False)
@@ -129,3 +130,27 @@ def test_servicenow_draft(client,monkeypatch):
     assert 'https://aymen-alarcon.github.io/portfolio/' in d['body']
     assert 'CV en pièce jointe' in d['body']
     assert client.post(f'/api/jobs/{jid}/application/download',headers=H,json={'recipient':'bad\n@example.com','subject':'Test','body':'Test','cv':'ai'}).status_code==422
+
+
+def test_posted_and_contact(client):
+    for i,posted in enumerate(['2025-02-01T12:00:00Z',None,'2025-01-01T00:00:00Z']):
+        payload={**JOB,'url':f'https://sample.org/job/{i}','posted_at':posted,'description':'Apply by sending your CV to recrutement@sample.org'}
+        assert client.post('/api/jobs',headers=H,json=payload).status_code==200
+    jobs=client.get('/api/jobs?sort=newest',headers=H).json()['items']
+    assert jobs[0]['posted_at'].startswith('2025-02-01') and jobs[-1]['posted_at'] is None
+    jid=jobs[0]['id']; d=client.get(f'/api/jobs/{jid}/application',headers=H).json()
+    assert d['recipient']=='recrutement@sample.org' and d['contact_source']==jobs[0]['url']
+    client.post('/api/jobs',headers=H,json={**JOB,'url':jobs[0]['url']})
+    assert client.get(f'/api/jobs/{jid}',headers=H).json()['posted_at'].startswith('2025-02-01')
+
+
+def test_manual_sync_failure(client):
+    client.post('/api/jobs',headers=H,json=JOB)
+    jid=client.get('/api/jobs',headers=H).json()['items'][0]['id']; path=f'/api/jobs/{jid}/application/confirm'
+    payload={'recipient':'recruitment@sample.org','confirmed':True}
+    with patch.object(main.tracker,'sheet_sync',side_effect=RuntimeError('private')):
+        r=client.post(path,headers=H,json=payload).json()
+        assert r['sheet_sync']=='failed' and r['status']=='manual_sent'
+    with patch.object(main.tracker,'sheet_sync',return_value='synced'):
+        r2=client.post(path,headers=H,json=payload).json()
+        assert r2['applied_at']==r['applied_at'] and r2['sheet_sync']=='synced'
